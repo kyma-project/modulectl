@@ -1,6 +1,6 @@
 # Generate a ModuleTemplate Custom Resource
 
-A ModuleTemplate custom resource (CR) represents a module in a particular version. Use [modulectl](https://github.com/kyma-project/modulectl) to generate a ModuleTemplate CR for your module.
+A ModuleTemplate custom resource (CR) represents a module in a particular version. Use modulectl to generate a ModuleTemplate CR for your module.
 
 ## Prerequisites
 
