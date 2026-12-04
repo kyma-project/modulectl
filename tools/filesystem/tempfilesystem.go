@@ -137,41 +137,7 @@ func newTempFileSystemWithDialer(resolver hostResolver) *TempFileSystem {
 	dialer := &net.Dialer{}
 	//nolint:forcetypeassert // http.DefaultTransport is always *http.Transport
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid address %s: %w", addr, err)
-		}
-		// IP literals need no resolution.
-		if net.ParseIP(host) != nil {
-			return dialer.DialContext(ctx, network, addr)
-		}
-		tfs.mu.Lock()
-		pinned, ok := tfs.pinnedAddrs[host]
-		tfs.mu.Unlock()
-		if !ok {
-			// No pinned entry: initial request or proxy address — dial normally.
-			return dialer.DialContext(ctx, network, addr)
-		}
-		// Pinned entry: redirect destination validated by checkRedirect.
-		// Dial only from the already-validated IP set — no second DNS lookup.
-		// Each attempt gets a capped sub-deadline so a stalled first address
-		// cannot exhaust the full context timeout before alternatives are tried.
-		var lastErr error
-		for _, a := range pinned {
-			dialCtx, cancel := context.WithTimeout(ctx, dialAttemptTimeout)
-			conn, dialErr := dialer.DialContext(dialCtx, network, net.JoinHostPort(a, port))
-			cancel()
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-			if ctx.Err() != nil {
-				break
-			}
-		}
-		return nil, fmt.Errorf("all addresses for %s failed: %w", host, lastErr)
-	}
+	transport.DialContext = tfs.dialContext(dialer)
 	tfs.httpClient = &http.Client{
 		Timeout:       httpGetTimeout,
 		CheckRedirect: tfs.checkRedirect,
@@ -220,6 +186,52 @@ func (fs *TempFileSystem) RemoveTempFiles() []error {
 	}
 	fs.files = []*os.File{}
 	return errs
+}
+
+// dialContext returns a DialContext function for the HTTP transport.
+//
+// For redirect destinations, checkRedirect resolves and validates the hostname
+// and stores the approved IPs in pinnedAddrs. dialContext then dials only from
+// that set — no second DNS lookup, closing the DNS-rebinding window.
+//
+// For the initial request or proxy addresses (no pinnedAddrs entry), it dials
+// normally so internal URLs and proxy hostnames are unaffected.
+func (fs *TempFileSystem) dialContext(dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address %s: %w", addr, err)
+		}
+		// IP literals need no resolution.
+		if net.ParseIP(host) != nil {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		fs.mu.Lock()
+		pinned, ok := fs.pinnedAddrs[host]
+		fs.mu.Unlock()
+		if !ok {
+			// No pinned entry: initial request or proxy address — dial normally.
+			return dialer.DialContext(ctx, network, addr)
+		}
+		// Pinned entry: redirect destination validated by checkRedirect.
+		// Dial only from the already-validated IP set — no second DNS lookup.
+		// Each attempt gets a capped sub-deadline so a stalled first address
+		// cannot exhaust the full context timeout before alternatives are tried.
+		var lastErr error
+		for _, a := range pinned {
+			dialCtx, cancel := context.WithTimeout(ctx, dialAttemptTimeout)
+			conn, dialErr := dialer.DialContext(dialCtx, network, net.JoinHostPort(a, port))
+			cancel()
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return nil, fmt.Errorf("all addresses for %s failed: %w", host, lastErr)
+	}
 }
 
 func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) error {
