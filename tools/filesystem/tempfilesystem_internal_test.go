@@ -182,6 +182,19 @@ func TestCheckRedirect_RFC1918_Blocked(t *testing.T) {
 	}
 }
 
+func TestCheckRedirect_CGNAT_Blocked(t *testing.T) {
+	// RFC6598 100.64.0.0/10 — used by Tailscale and other overlay networks.
+	for _, addr := range []string{
+		"https://100.64.0.1/secret",
+		"https://100.127.255.255/secret",
+	} {
+		req := makeReq(t, addr)
+		err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
+		require.Error(t, err, "expected block for %s", addr)
+		assert.Contains(t, err.Error(), "redirect blocked")
+	}
+}
+
 func TestCheckRedirect_LinkLocal_Blocked(t *testing.T) {
 	req := makeReq(t, "https://169.254.169.254/latest/meta-data/")
 	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
@@ -233,6 +246,22 @@ func TestCheckRedirect_SameHost_Allowed(t *testing.T) {
 	// the host resolves to a private IP — the user explicitly configured this origin.
 	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
 	req := makeReq(t, "https://artifacts.internal/content")
+	err := fs.checkRedirect(req, via(t, "https://artifacts.internal/redirect"))
+	require.NoError(t, err)
+}
+
+func TestCheckRedirect_SameHostExplicitPort_Allowed(t *testing.T) {
+	// artifacts.internal:443 is the same origin as artifacts.internal — must not
+	// fall through to DNS validation and get blocked on a private IP.
+	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
+	req := makeReq(t, "https://artifacts.internal:443/content")
+	err := fs.checkRedirect(req, via(t, "https://artifacts.internal/redirect"))
+	require.NoError(t, err)
+}
+
+func TestCheckRedirect_SameHostCaseInsensitive_Allowed(t *testing.T) {
+	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
+	req := makeReq(t, "https://ARTIFACTS.INTERNAL/content")
 	err := fs.checkRedirect(req, via(t, "https://artifacts.internal/redirect"))
 	require.NoError(t, err)
 }

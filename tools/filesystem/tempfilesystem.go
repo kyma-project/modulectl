@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	httpGetTimeout     = 20 * time.Second
-	dialAttemptTimeout = httpGetTimeout / 2
-	maxRedirects       = 10
+	httpGetTimeout        = 20 * time.Second
+	dialAttemptTimeout    = httpGetTimeout / 2
+	minDialAttemptTimeout = 2 * time.Second
+	maxRedirects          = 10
 )
 
 var (
@@ -27,18 +28,11 @@ var (
 	errTooManyRedirects = errors.New("redirect blocked: too many redirects")
 )
 
-func privateRanges() []*net.IPNet {
+// customBlockedRanges lists ranges not covered by net.IP's stdlib classification
+// methods (IsPrivate, IsLoopback, IsLinkLocalUnicast, IsUnspecified, IsMulticast).
+func customBlockedRanges() []*net.IPNet {
 	cidrs := []string{
-		"0.0.0.0/32",     // unspecified IPv4 — connects to loopback on Linux
-		"127.0.0.0/8",    // loopback
-		"::/128",         // unspecified IPv6 — connects to loopback on Linux
-		"::1/128",        // IPv6 loopback
-		"10.0.0.0/8",     // RFC1918
-		"172.16.0.0/12",  // RFC1918
-		"192.168.0.0/16", // RFC1918
-		"169.254.0.0/16", // link-local / cloud metadata
-		"fe80::/10",      // IPv6 link-local
-		"fc00::/7",       // IPv6 unique-local (fc00::/7 covers fc00:: and fd00::)
+		"100.64.0.0/10", // RFC6598 CGNAT / overlay networks (e.g. Tailscale)
 	}
 	ranges := make([]*net.IPNet, 0, len(cidrs))
 	for _, cidr := range cidrs {
@@ -54,12 +48,16 @@ func isPrivateIP(host string) bool {
 	if i := strings.IndexByte(host, '%'); i != -1 {
 		host = host[:i]
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	parsed := net.ParseIP(host)
+	if parsed == nil {
 		return false
 	}
-	return slices.ContainsFunc(privateRanges(), func(r *net.IPNet) bool {
-		return r.Contains(ip)
+	if parsed.IsLoopback() || parsed.IsPrivate() ||
+		parsed.IsLinkLocalUnicast() || parsed.IsUnspecified() || parsed.IsMulticast() {
+		return true
+	}
+	return slices.ContainsFunc(customBlockedRanges(), func(r *net.IPNet) bool {
+		return r.Contains(parsed)
 	})
 }
 
@@ -215,12 +213,23 @@ func (fs *TempFileSystem) dialContext(dialer *net.Dialer) func(context.Context, 
 		}
 		// Pinned entry: redirect destination validated by checkRedirect.
 		// Dial only from the already-validated IP set — no second DNS lookup.
-		// Each attempt gets a capped sub-deadline so a stalled first address
-		// cannot exhaust the full context timeout before alternatives are tried.
+		// The remaining context budget is split evenly across the remaining
+		// addresses so that stalling connections cannot exhaust the full timeout.
+		// A minimum floor ensures each attempt gets at least minDialAttemptTimeout
+		// regardless of how many addresses were returned.
+		deadline, ok := ctx.Deadline()
 		var lastErr error
-		for _, a := range pinned {
-			dialCtx, cancel := context.WithTimeout(ctx, dialAttemptTimeout)
-			conn, dialErr := dialer.DialContext(dialCtx, network, net.JoinHostPort(a, port))
+		for i, ipAddr := range pinned {
+			var perAttempt time.Duration
+			if ok {
+				remaining := time.Until(deadline)
+				left := len(pinned) - i
+				perAttempt = max(remaining/time.Duration(left), minDialAttemptTimeout)
+			} else {
+				perAttempt = dialAttemptTimeout
+			}
+			dialCtx, cancel := context.WithTimeout(ctx, perAttempt)
+			conn, dialErr := dialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr, port))
 			cancel()
 			if dialErr == nil {
 				return conn, nil
@@ -234,6 +243,25 @@ func (fs *TempFileSystem) dialContext(dialer *net.Dialer) func(context.Context, 
 	}
 }
 
+// sameOrigin reports whether two HTTPS URL.Host values refer to the same
+// effective origin. URL.Host may or may not include the port, so we normalise
+// both sides: lowercase the hostname and default the port to 443.
+func sameOrigin(a, b string) bool {
+	return normalizeHTTPSHost(a) == normalizeHTTPSHost(b)
+}
+
+func normalizeHTTPSHost(host string) string {
+	hostname, port, err := net.SplitHostPort(host)
+	if err != nil {
+		// No port present — host is just the hostname.
+		return strings.ToLower(host) + ":443"
+	}
+	if port == "" {
+		port = "443"
+	}
+	return strings.ToLower(hostname) + ":" + port
+}
+
 func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return errTooManyRedirects
@@ -243,7 +271,7 @@ func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) 
 	}
 	// Same-host redirects stay on the origin the user explicitly configured, so
 	// no further validation is needed — the host was already trusted.
-	if req.URL.Host == via[0].URL.Host {
+	if sameOrigin(req.URL.Host, via[0].URL.Host) {
 		return nil
 	}
 	host := req.URL.Hostname()
