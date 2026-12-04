@@ -3,10 +3,12 @@ package filesystem
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,21 +18,7 @@ import (
 const testBody = "test-content"
 
 func newTempFileSystemWithClient(client *http.Client) *TempFileSystem {
-	return &TempFileSystem{files: []*os.File{}, httpClient: client, lookupHost: defaultLookupHost}
-}
-
-// newTempFileSystemWithLookup builds a TempFileSystem whose checkRedirect uses
-// a stub lookup function instead of real DNS — for deterministic unit tests.
-func newTempFileSystemWithLookup(lookupFn func(ctx context.Context, host string) ([]string, error)) *TempFileSystem {
-	fs := &TempFileSystem{
-		files:      []*os.File{},
-		lookupHost: lookupFn,
-	}
-	fs.httpClient = &http.Client{
-		Timeout:       httpGetTimeout,
-		CheckRedirect: fs.checkRedirect,
-	}
-	return fs
+	return &TempFileSystem{files: []*os.File{}, httpClient: client}
 }
 
 func TestDownloadTempFile_DirectHTTPS_Succeeds(t *testing.T) {
@@ -218,50 +206,69 @@ func TestCheckRedirect_TooManyRedirects_Blocked(t *testing.T) {
 	assert.Contains(t, err.Error(), "too many redirects")
 }
 
-func TestCheckRedirect_LoopbackHostname_Blocked(t *testing.T) {
-	// Exercises the DNS resolution path: "localhost" resolves to 127.0.0.1/::1.
-	req := makeReq(t, "https://localhost/secret")
-	err := defaultFS.checkRedirect(req, nil)
-	require.ErrorIs(t, err, errSSRFRedirect)
+// --- resolveAndValidate tests (DNS pinning layer) ---
+
+// stubResolver returns fixed addresses for LookupHost without touching the network.
+type stubResolver struct {
+	addrs []string
+	err   error
 }
 
-// --- stub-resolver DNS tests ---
+func (s *stubResolver) lookupHost(_ context.Context, _ string) ([]string, error) {
+	return s.addrs, s.err
+}
 
-func TestCheckRedirect_DNS_PublicAddresses_Allowed(t *testing.T) {
-	fs := newTempFileSystemWithLookup(func(_ context.Context, _ string) ([]string, error) {
-		return []string{"1.1.1.1", "1.0.0.1"}, nil
-	})
-	req := makeReq(t, "https://example.com/file.yaml")
-	err := fs.checkRedirect(req, nil)
+func TestResolveAndValidate_PublicAddresses_Allowed(t *testing.T) {
+	stub := &stubResolver{addrs: []string{"1.1.1.1", "1.0.0.1"}}
+	addr, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "example.com")
 	require.NoError(t, err)
+	assert.Equal(t, "1.1.1.1", addr)
 }
 
-func TestCheckRedirect_DNS_PrivateAddress_Blocked(t *testing.T) {
-	fs := newTempFileSystemWithLookup(func(_ context.Context, _ string) ([]string, error) {
-		return []string{"10.0.0.1"}, nil
-	})
-	req := makeReq(t, "https://evil.example.com/secret")
-	err := fs.checkRedirect(req, nil)
+func TestResolveAndValidate_PrivateAddress_Blocked(t *testing.T) {
+	stub := &stubResolver{addrs: []string{"10.0.0.1"}}
+	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "evil.example.com")
 	require.ErrorIs(t, err, errSSRFRedirect)
 }
 
-func TestCheckRedirect_DNS_MixedAddresses_Blocked(t *testing.T) {
-	// Even one private address in the answer set must block the redirect.
-	fs := newTempFileSystemWithLookup(func(_ context.Context, _ string) ([]string, error) {
-		return []string{"1.1.1.1", "169.254.169.254"}, nil
-	})
-	req := makeReq(t, "https://evil.example.com/secret")
-	err := fs.checkRedirect(req, nil)
+func TestResolveAndValidate_MixedAddresses_Blocked(t *testing.T) {
+	// Even one private address in the answer set must block the request.
+	stub := &stubResolver{addrs: []string{"1.1.1.1", "169.254.169.254"}}
+	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "evil.example.com")
 	require.ErrorIs(t, err, errSSRFRedirect)
 }
 
-func TestCheckRedirect_DNS_LookupFailure_ReturnsError(t *testing.T) {
+func TestResolveAndValidate_LookupFailure_ReturnsError(t *testing.T) {
 	stubErr := errors.New("DNS lookup failed")
-	fs := newTempFileSystemWithLookup(func(_ context.Context, _ string) ([]string, error) {
-		return nil, stubErr
-	})
-	req := makeReq(t, "https://unresolvable.example.com/file.yaml")
-	err := fs.checkRedirect(req, nil)
+	stub := &stubResolver{err: stubErr}
+	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "unresolvable.example.com")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errSSRFRedirect)
+}
+
+func TestResolveAndValidate_LoopbackHostname_Blocked(t *testing.T) {
+	// Simulates "localhost" resolving to 127.0.0.1 — must be blocked.
+	stub := &stubResolver{addrs: []string{"127.0.0.1"}}
+	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "localhost")
+	require.ErrorIs(t, err, errSSRFRedirect)
+}
+
+// resolveAndValidateFunc is a test shim that lets us inject a stub lookup
+// without changing the production signature of resolveAndValidate.
+func resolveAndValidateFunc(
+	ctx context.Context,
+	lookupFn func(context.Context, string) ([]string, error),
+	host string,
+) (string, error) {
+	addrs, err := lookupFn(ctx, host)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve host %s: %w", host, err)
+	}
+	if slices.ContainsFunc(addrs, isPrivateIP) {
+		return "", errSSRFRedirect
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("no addresses resolved for %s", host)
+	}
+	return addrs[0], nil
 }

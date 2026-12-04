@@ -23,8 +23,6 @@ var (
 	errBadHTTPStatus    = errors.New("bad http status")
 	errSSRFRedirect     = errors.New("redirect blocked: destination is a private or non-https address")
 	errTooManyRedirects = errors.New("redirect blocked: too many redirects")
-	//nolint:gochecknoglobals // package-level default to allow test injection without changing exported API
-	defaultLookupHost = net.DefaultResolver.LookupHost
 )
 
 func privateRanges() []*net.IPNet {
@@ -63,20 +61,64 @@ func isPrivateIP(host string) bool {
 	})
 }
 
+// resolveAndValidate resolves host, checks every returned IP against the private
+// ranges, and returns the first address suitable for dialing. It is used by the
+// custom DialContext so that the DNS result that passed validation is the same
+// address that the TCP connection uses — preventing DNS rebinding.
+func resolveAndValidate(ctx context.Context, resolver *net.Resolver, host string) (string, error) {
+	addrs, err := resolver.LookupHost(ctx, host)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve host %s: %w", host, err)
+	}
+	if slices.ContainsFunc(addrs, isPrivateIP) {
+		return "", errSSRFRedirect
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("no addresses resolved for %s", host) //nolint:err113 // one-off diagnostic error
+	}
+	return addrs[0], nil
+}
+
 type TempFileSystem struct {
 	files      []*os.File
 	httpClient *http.Client
-	lookupHost func(ctx context.Context, host string) ([]string, error)
 }
 
 func NewTempFileSystem() *TempFileSystem {
+	return newTempFileSystemWithDialer(&net.Resolver{PreferGo: true})
+}
+
+// newTempFileSystemWithDialer wires up an HTTP client whose DialContext resolves
+// hostnames using resolver, validates every IP, and pins the connection to the
+// first validated address. This eliminates the DNS-rebinding window that exists
+// when DNS resolution and dialing are two separate steps.
+func newTempFileSystemWithDialer(resolver *net.Resolver) *TempFileSystem {
 	tfs := &TempFileSystem{
-		files:      []*os.File{},
-		lookupHost: defaultLookupHost,
+		files: []*os.File{},
+	}
+	dialer := &net.Dialer{}
+	//nolint:forcetypeassert // http.DefaultTransport is always *http.Transport
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address %s: %w", addr, err)
+		}
+		// Skip resolution for IP literals — the scheme/private-IP check in
+		// checkRedirect already validated them before we get here.
+		if net.ParseIP(host) == nil {
+			resolved, resolveErr := resolveAndValidate(ctx, resolver, host)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			addr = net.JoinHostPort(resolved, port)
+		}
+		return dialer.DialContext(ctx, network, addr)
 	}
 	tfs.httpClient = &http.Client{
 		Timeout:       httpGetTimeout,
 		CheckRedirect: tfs.checkRedirect,
+		Transport:     transport,
 	}
 	return tfs
 }
@@ -136,14 +178,9 @@ func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) 
 		return errSSRFRedirect
 	}
 	host := req.URL.Hostname()
+	// Block IP literals pointing at private ranges immediately; hostname-based
+	// redirects are validated when the transport dials (resolveAndValidate).
 	if isPrivateIP(host) {
-		return errSSRFRedirect
-	}
-	addrs, err := fs.lookupHost(req.Context(), host)
-	if err != nil {
-		return fmt.Errorf("failed to resolve redirect host %s: %w", host, err)
-	}
-	if slices.ContainsFunc(addrs, isPrivateIP) {
 		return errSSRFRedirect
 	}
 	return nil
