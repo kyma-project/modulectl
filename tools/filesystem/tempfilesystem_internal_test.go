@@ -16,7 +16,12 @@ import (
 const testBody = "test-content"
 
 func newTempFileSystemWithClient(client *http.Client) *TempFileSystem {
-	return &TempFileSystem{files: []*os.File{}, httpClient: client}
+	return &TempFileSystem{
+		files:       []*os.File{},
+		httpClient:  client,
+		resolver:    &stubResolver{},
+		pinnedAddrs: make(map[string][]string),
+	}
 }
 
 // stubResolver implements hostResolver with fixed responses for deterministic unit tests.
@@ -211,6 +216,33 @@ func TestCheckRedirect_TooManyRedirects_Blocked(t *testing.T) {
 	err := defaultFS.checkRedirect(req, via)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "too many redirects")
+}
+
+func TestCheckRedirect_HostnameResolvingToPrivateIP_Blocked(t *testing.T) {
+	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
+	req := makeReq(t, "https://evil.example.com/secret")
+	err := fs.checkRedirect(req, nil)
+	require.ErrorIs(t, err, errSSRFRedirect)
+}
+
+func TestCheckRedirect_HostnameResolvingToPublicIP_Allowed(t *testing.T) {
+	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"1.1.1.1"}})
+	req := makeReq(t, "https://example.com/file.yaml")
+	err := fs.checkRedirect(req, nil)
+	require.NoError(t, err)
+}
+
+func TestCheckRedirect_PinsAddrsForDialContext(t *testing.T) {
+	// After checkRedirect approves a redirect, the resolved IPs must be stored
+	// in pinnedAddrs so DialContext can use them without a second DNS lookup.
+	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"1.1.1.1", "1.0.0.1"}})
+	req := makeReq(t, "https://example.com/file.yaml")
+	require.NoError(t, fs.checkRedirect(req, nil))
+
+	fs.mu.Lock()
+	pinned := fs.pinnedAddrs["example.com"]
+	fs.mu.Unlock()
+	assert.Equal(t, []string{"1.1.1.1", "1.0.0.1"}, pinned)
 }
 
 // --- resolveAndValidate unit tests ---

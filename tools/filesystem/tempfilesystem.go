@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -84,15 +85,32 @@ func resolveAndValidate(ctx context.Context, resolver hostResolver, host string)
 type TempFileSystem struct {
 	files      []*os.File
 	httpClient *http.Client
+	resolver   hostResolver
+	// pinnedAddrs stores the validated IP set resolved by checkRedirect for each
+	// redirect hostname. DialContext uses these IPs to pin the connection — dialing
+	// only addresses from the already-validated set closes the DNS-rebinding window.
+	// Entries are written by checkRedirect and consumed by DialContext; the mutex
+	// protects concurrent redirect handling by the http.Client.
+	pinnedAddrs map[string][]string
+	mu          sync.Mutex
 }
 
 func NewTempFileSystem() *TempFileSystem {
 	return newTempFileSystemWithDialer(&net.Resolver{PreferGo: true})
 }
 
-// newTempFileSystemWithDialer wires up an HTTP client whose DialContext resolves
-// hostnames using resolver, validates every IP, and pins the connection to the
-// validated address — closing the DNS-rebinding window for direct connections.
+// newTempFileSystemWithDialer wires up an HTTP client with the following design:
+//
+//   - checkRedirect validates every redirect destination: scheme must be HTTPS,
+//     IP literals must not be private, and hostname-based destinations are resolved
+//     and checked against the private-range blocklist. Validated IPs are stored in
+//     pinnedAddrs so DialContext can reuse them without a second lookup.
+//
+//   - DialContext checks pinnedAddrs for the hostname being dialed. If a pinned
+//     entry exists (i.e. this is a redirect destination), it dials only from that
+//     validated set — no second DNS lookup, no rebinding window. If no entry exists
+//     (initial request, or proxy address), it dials normally without validation,
+//     so internal URLs and proxy hostnames are unaffected.
 //
 // # Proxy environments
 //
@@ -104,15 +122,16 @@ func NewTempFileSystem() *TempFileSystem {
 // requires CONNECT.
 //
 // Because Go's Transport calls DialContext with the proxy's address (not the
-// target's), our DNS-pinning in DialContext validates the proxy host, not the
-// redirect destination. checkRedirect blocks non-HTTPS schemes and private IP
-// literals unconditionally, but for hostname-based redirect destinations the proxy
-// makes its own TCP connection — modulectl cannot pin or validate that dial.
-// SSRF prevention for hostname-based redirects in a proxied environment is
-// therefore the responsibility of the proxy's egress policy.
+// target's), DialContext never sees redirect destination hostnames in the proxied
+// path — the proxy dials the destination itself. checkRedirect's DNS check is
+// therefore the only validation that covers redirect destinations via a proxy.
+// A DNS rebinding race remains (the proxy does its own lookup independently), but
+// that is the proxy's responsibility to prevent via egress policy.
 func newTempFileSystemWithDialer(resolver hostResolver) *TempFileSystem {
 	tfs := &TempFileSystem{
-		files: []*os.File{},
+		files:       []*os.File{},
+		resolver:    resolver,
+		pinnedAddrs: make(map[string][]string),
 	}
 	dialer := &net.Dialer{}
 	//nolint:forcetypeassert // http.DefaultTransport is always *http.Transport
@@ -122,18 +141,21 @@ func newTempFileSystemWithDialer(resolver hostResolver) *TempFileSystem {
 		if err != nil {
 			return nil, fmt.Errorf("invalid address %s: %w", addr, err)
 		}
-		// IP literals skip resolution — checkRedirect already validated them.
+		// IP literals need no resolution.
 		if net.ParseIP(host) != nil {
 			return dialer.DialContext(ctx, network, addr)
 		}
-		addrs, resolveErr := resolveAndValidate(ctx, resolver, host)
-		if resolveErr != nil {
-			return nil, resolveErr
+		tfs.mu.Lock()
+		pinned, ok := tfs.pinnedAddrs[host]
+		tfs.mu.Unlock()
+		if !ok {
+			// No pinned entry: initial request or proxy address — dial normally.
+			return dialer.DialContext(ctx, network, addr)
 		}
-		// Try each validated address in order. Resolving once and dialing only
-		// IPs from that set prevents a second DNS lookup (DNS-rebinding window).
+		// Pinned entry: redirect destination validated by checkRedirect.
+		// Dial only from the already-validated IP set — no second DNS lookup.
 		var lastErr error
-		for _, a := range addrs {
+		for _, a := range pinned {
 			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(a, port))
 			if dialErr == nil {
 				return conn, nil
@@ -205,11 +227,22 @@ func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) 
 		return errSSRFRedirect
 	}
 	host := req.URL.Hostname()
-	// Block private IP literals unconditionally. Hostname-based redirects are
-	// validated by DialContext (direct) or by the egress proxy (proxied path).
 	if isPrivateIP(host) {
 		return errSSRFRedirect
 	}
+	// Resolve the hostname, reject if any IP is private, and store the validated
+	// set so DialContext can pin the connection without a second DNS lookup.
+	// For proxied connections DialContext receives the proxy address and never dials
+	// the redirect destination directly, so this check is the only validation that
+	// covers that path (a DNS rebinding race remains, but preventing that is the
+	// proxy's responsibility).
+	addrs, err := resolveAndValidate(req.Context(), fs.resolver, host)
+	if err != nil {
+		return err
+	}
+	fs.mu.Lock()
+	fs.pinnedAddrs[host] = addrs
+	fs.mu.Unlock()
 	return nil
 }
 
