@@ -253,13 +253,17 @@ func sameOrigin(a, b string) bool {
 func normalizeHTTPSHost(host string) string {
 	hostname, port, err := net.SplitHostPort(host)
 	if err != nil {
-		// No port present — host is just the hostname.
-		return strings.ToLower(host) + ":443"
-	}
-	if port == "" {
+		// No port present — host is a bare hostname or bracketed IPv6 literal.
+		// SplitHostPort strips brackets; replicate that by using it as the hostname.
+		hostname = strings.ToLower(strings.Trim(host, "[]"))
 		port = "443"
+	} else {
+		hostname = strings.ToLower(hostname)
+		if port == "" {
+			port = "443"
+		}
 	}
-	return strings.ToLower(hostname) + ":" + port
+	return net.JoinHostPort(hostname, port)
 }
 
 func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) error {

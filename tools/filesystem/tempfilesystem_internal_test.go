@@ -266,6 +266,15 @@ func TestCheckRedirect_SameHostCaseInsensitive_Allowed(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestCheckRedirect_SameIPv6HostExplicitPort_Allowed(t *testing.T) {
+	// [::1] and [::1]:443 must normalize to the same origin so a same-host
+	// redirect that adds or drops the explicit port is not incorrectly blocked.
+	fs := newTempFileSystemWithDialer(&stubResolver{})
+	req := makeReq(t, "https://[::1]:443/content")
+	err := fs.checkRedirect(req, via(t, "https://[::1]/redirect"))
+	require.NoError(t, err)
+}
+
 func TestCheckRedirect_HostnameResolvingToPrivateIP_Blocked(t *testing.T) {
 	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
 	req := makeReq(t, "https://evil.example.com/secret")
