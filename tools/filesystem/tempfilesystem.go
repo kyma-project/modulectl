@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	httpGetTimeout = 20 * time.Second
-	maxRedirects   = 10
+	httpGetTimeout     = 20 * time.Second
+	dialAttemptTimeout = httpGetTimeout / 2
+	maxRedirects       = 10
 )
 
 var (
@@ -154,13 +155,20 @@ func newTempFileSystemWithDialer(resolver hostResolver) *TempFileSystem {
 		}
 		// Pinned entry: redirect destination validated by checkRedirect.
 		// Dial only from the already-validated IP set — no second DNS lookup.
+		// Each attempt gets a capped sub-deadline so a stalled first address
+		// cannot exhaust the full context timeout before alternatives are tried.
 		var lastErr error
 		for _, a := range pinned {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(a, port))
+			dialCtx, cancel := context.WithTimeout(ctx, dialAttemptTimeout)
+			conn, dialErr := dialer.DialContext(dialCtx, network, net.JoinHostPort(a, port))
+			cancel()
 			if dialErr == nil {
 				return conn, nil
 			}
 			lastErr = dialErr
+			if ctx.Err() != nil {
+				break
+			}
 		}
 		return nil, fmt.Errorf("all addresses for %s failed: %w", host, lastErr)
 	}
@@ -218,20 +226,20 @@ func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) 
 	if len(via) >= maxRedirects {
 		return errTooManyRedirects
 	}
-	// Relative redirects have no host — the client resolves them against the original
-	// (already-validated) host, so they cannot change scheme or destination.
-	if !req.URL.IsAbs() {
-		return nil
-	}
 	if req.URL.Scheme != "https" {
 		return errSSRFRedirect
+	}
+	// Same-host redirects stay on the origin the user explicitly configured, so
+	// no further validation is needed — the host was already trusted.
+	if req.URL.Host == via[0].URL.Host {
+		return nil
 	}
 	host := req.URL.Hostname()
 	if isPrivateIP(host) {
 		return errSSRFRedirect
 	}
-	// Resolve the hostname, reject if any IP is private, and store the validated
-	// set so DialContext can pin the connection without a second DNS lookup.
+	// Cross-host redirect: resolve and reject if any IP is private. Store the
+	// validated set so DialContext can pin the connection without a second lookup.
 	// For proxied connections DialContext receives the proxy address and never dials
 	// the redirect destination directly, so this check is the only validation that
 	// covers that path (a DNS rebinding race remains, but preventing that is the

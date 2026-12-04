@@ -54,8 +54,8 @@ func TestDownloadTempFile_DirectHTTPS_Succeeds(t *testing.T) {
 
 func TestDownloadTempFile_SameHostPathRedirect_Succeeds(t *testing.T) {
 	// A single TLS server that redirects /redirect -> /content on the same host.
-	// Go resolves this to an absolute URL with the same scheme+host before calling
-	// checkRedirect, so the same-host redirect is exercised end-to-end.
+	// Same-host redirects must be allowed by the production policy even though
+	// the host (127.0.0.1) is a loopback address.
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/redirect" {
 			http.Redirect(w, r, "/content", http.StatusFound)
@@ -66,13 +66,13 @@ func TestDownloadTempFile_SameHostPathRedirect_Succeeds(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	// Use the default test client (no SSRF check) — the same-host redirect goes to
-	// 127.0.0.1 which would otherwise be blocked. This test verifies the download
-	// path works with redirects; policy enforcement is covered by checkRedirect tests.
 	parsedURL, err := url.Parse(srv.URL + "/redirect")
 	require.NoError(t, err)
 
-	fs := newTempFileSystemWithClient(srv.Client())
+	// Use NewTempFileSystem for production policy; replace transport so the test
+	// TLS certificate is trusted.
+	fs := NewTempFileSystem()
+	fs.httpClient.Transport = srv.Client().Transport
 	t.Cleanup(func() { _ = fs.RemoveTempFiles() })
 
 	path, err := fs.DownloadTempFile("", "test-*", parsedURL)
@@ -121,24 +121,31 @@ func makeReq(t *testing.T, rawURL string) *http.Request {
 	return req
 }
 
+// via builds a []*http.Request chain whose first entry is a request to originURL,
+// matching what http.Client passes to CheckRedirect.
+func via(t *testing.T, originURL string) []*http.Request {
+	t.Helper()
+	return []*http.Request{makeReq(t, originURL)}
+}
+
 func TestCheckRedirect_HTTPSPublicHost_Allowed(t *testing.T) {
 	// Use a public IP literal to avoid a live DNS lookup in unit tests.
 	// 1.1.1.1 is Cloudflare's public resolver — not in any private range.
 	req := makeReq(t, "https://1.1.1.1/some/file.yaml")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.NoError(t, err)
 }
 
 func TestCheckRedirect_HTTPScheme_Blocked(t *testing.T) {
 	req := makeReq(t, "http://example.com/file.yaml")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redirect blocked")
 }
 
 func TestCheckRedirect_Loopback_Blocked(t *testing.T) {
 	req := makeReq(t, "https://127.0.0.1/secret")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redirect blocked")
 }
@@ -149,7 +156,7 @@ func TestCheckRedirect_UnspecifiedAddress_Blocked(t *testing.T) {
 		"https://[::]/secret",
 	} {
 		req := makeReq(t, addr)
-		err := defaultFS.checkRedirect(req, nil)
+		err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 		require.Error(t, err, "expected block for %s", addr)
 		assert.Contains(t, err.Error(), "redirect blocked")
 	}
@@ -157,7 +164,7 @@ func TestCheckRedirect_UnspecifiedAddress_Blocked(t *testing.T) {
 
 func TestCheckRedirect_IPv6Loopback_Blocked(t *testing.T) {
 	req := makeReq(t, "https://[::1]/secret")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redirect blocked")
 }
@@ -169,7 +176,7 @@ func TestCheckRedirect_RFC1918_Blocked(t *testing.T) {
 		"https://192.168.1.1/secret",
 	} {
 		req := makeReq(t, addr)
-		err := defaultFS.checkRedirect(req, nil)
+		err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 		require.Error(t, err, "expected block for %s", addr)
 		assert.Contains(t, err.Error(), "redirect blocked")
 	}
@@ -177,14 +184,14 @@ func TestCheckRedirect_RFC1918_Blocked(t *testing.T) {
 
 func TestCheckRedirect_LinkLocal_Blocked(t *testing.T) {
 	req := makeReq(t, "https://169.254.169.254/latest/meta-data/")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redirect blocked")
 }
 
 func TestCheckRedirect_IPv6LinkLocal_Blocked(t *testing.T) {
 	req := makeReq(t, "https://[fe80::1]/secret")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redirect blocked")
 }
@@ -195,7 +202,7 @@ func TestCheckRedirect_IPv6UniqueLocal_Blocked(t *testing.T) {
 		"https://[fd00::1]/secret",
 	} {
 		req := makeReq(t, addr)
-		err := defaultFS.checkRedirect(req, nil)
+		err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 		require.Error(t, err, "expected block for %s", addr)
 		assert.Contains(t, err.Error(), "redirect blocked")
 	}
@@ -205,39 +212,51 @@ func TestCheckRedirect_ScopedIPv6LinkLocal_Blocked(t *testing.T) {
 	// fe80::1%eth0 — zone ID must be stripped before classification.
 	// url.Parse percent-encodes the '%' as '%25', Hostname() decodes it back.
 	req := makeReq(t, "https://[fe80::1%25eth0]/secret")
-	err := defaultFS.checkRedirect(req, nil)
+	err := defaultFS.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redirect blocked")
 }
 
 func TestCheckRedirect_TooManyRedirects_Blocked(t *testing.T) {
 	req := makeReq(t, "https://1.1.1.1/file.yaml")
-	via := make([]*http.Request, maxRedirects)
-	err := defaultFS.checkRedirect(req, via)
+	manyVia := make([]*http.Request, maxRedirects)
+	for i := range manyVia {
+		manyVia[i] = makeReq(t, "https://origin.example.com/")
+	}
+	err := defaultFS.checkRedirect(req, manyVia)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "too many redirects")
+}
+
+func TestCheckRedirect_SameHost_Allowed(t *testing.T) {
+	// Same-host redirect (e.g. /redirect -> /content) must be allowed even when
+	// the host resolves to a private IP — the user explicitly configured this origin.
+	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
+	req := makeReq(t, "https://artifacts.internal/content")
+	err := fs.checkRedirect(req, via(t, "https://artifacts.internal/redirect"))
+	require.NoError(t, err)
 }
 
 func TestCheckRedirect_HostnameResolvingToPrivateIP_Blocked(t *testing.T) {
 	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"10.0.0.1"}})
 	req := makeReq(t, "https://evil.example.com/secret")
-	err := fs.checkRedirect(req, nil)
+	err := fs.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.ErrorIs(t, err, errSSRFRedirect)
 }
 
 func TestCheckRedirect_HostnameResolvingToPublicIP_Allowed(t *testing.T) {
 	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"1.1.1.1"}})
 	req := makeReq(t, "https://example.com/file.yaml")
-	err := fs.checkRedirect(req, nil)
+	err := fs.checkRedirect(req, via(t, "https://origin.example.com/"))
 	require.NoError(t, err)
 }
 
 func TestCheckRedirect_PinsAddrsForDialContext(t *testing.T) {
-	// After checkRedirect approves a redirect, the resolved IPs must be stored
-	// in pinnedAddrs so DialContext can use them without a second DNS lookup.
+	// After checkRedirect approves a cross-host redirect, the resolved IPs must
+	// be stored in pinnedAddrs so DialContext can use them without a second lookup.
 	fs := newTempFileSystemWithDialer(&stubResolver{addrs: []string{"1.1.1.1", "1.0.0.1"}})
 	req := makeReq(t, "https://example.com/file.yaml")
-	require.NoError(t, fs.checkRedirect(req, nil))
+	require.NoError(t, fs.checkRedirect(req, via(t, "https://origin.example.com/")))
 
 	fs.mu.Lock()
 	pinned := fs.pinnedAddrs["example.com"]
