@@ -3,12 +3,10 @@ package filesystem
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +17,16 @@ const testBody = "test-content"
 
 func newTempFileSystemWithClient(client *http.Client) *TempFileSystem {
 	return &TempFileSystem{files: []*os.File{}, httpClient: client}
+}
+
+// stubResolver implements hostResolver with fixed responses for deterministic unit tests.
+type stubResolver struct {
+	addrs []string
+	err   error
+}
+
+func (s *stubResolver) LookupHost(_ context.Context, _ string) ([]string, error) {
+	return s.addrs, s.err
 }
 
 func TestDownloadTempFile_DirectHTTPS_Succeeds(t *testing.T) {
@@ -96,8 +104,7 @@ func TestDownloadTempFile_ProhibitedRedirect_Blocked(t *testing.T) {
 
 // --- checkRedirect policy unit tests ---
 
-// defaultFS is a convenience instance for tests that call checkRedirect directly
-// and don't need a custom lookup function.
+// defaultFS is a convenience instance for tests that call checkRedirect directly.
 var defaultFS = NewTempFileSystem()
 
 func makeReq(t *testing.T, rawURL string) *http.Request {
@@ -206,42 +213,32 @@ func TestCheckRedirect_TooManyRedirects_Blocked(t *testing.T) {
 	assert.Contains(t, err.Error(), "too many redirects")
 }
 
-// --- resolveAndValidate tests (DNS pinning layer) ---
-
-// stubResolver returns fixed addresses for LookupHost without touching the network.
-type stubResolver struct {
-	addrs []string
-	err   error
-}
-
-func (s *stubResolver) lookupHost(_ context.Context, _ string) ([]string, error) {
-	return s.addrs, s.err
-}
+// --- resolveAndValidate unit tests ---
 
 func TestResolveAndValidate_PublicAddresses_Allowed(t *testing.T) {
 	stub := &stubResolver{addrs: []string{"1.1.1.1", "1.0.0.1"}}
-	addr, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "example.com")
+	addr, err := resolveAndValidate(t.Context(), stub, "example.com")
 	require.NoError(t, err)
 	assert.Equal(t, "1.1.1.1", addr)
 }
 
 func TestResolveAndValidate_PrivateAddress_Blocked(t *testing.T) {
 	stub := &stubResolver{addrs: []string{"10.0.0.1"}}
-	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "evil.example.com")
+	_, err := resolveAndValidate(t.Context(), stub, "evil.example.com")
 	require.ErrorIs(t, err, errSSRFRedirect)
 }
 
 func TestResolveAndValidate_MixedAddresses_Blocked(t *testing.T) {
 	// Even one private address in the answer set must block the request.
 	stub := &stubResolver{addrs: []string{"1.1.1.1", "169.254.169.254"}}
-	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "evil.example.com")
+	_, err := resolveAndValidate(t.Context(), stub, "evil.example.com")
 	require.ErrorIs(t, err, errSSRFRedirect)
 }
 
 func TestResolveAndValidate_LookupFailure_ReturnsError(t *testing.T) {
 	stubErr := errors.New("DNS lookup failed")
 	stub := &stubResolver{err: stubErr}
-	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "unresolvable.example.com")
+	_, err := resolveAndValidate(t.Context(), stub, "unresolvable.example.com")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errSSRFRedirect)
 }
@@ -249,26 +246,6 @@ func TestResolveAndValidate_LookupFailure_ReturnsError(t *testing.T) {
 func TestResolveAndValidate_LoopbackHostname_Blocked(t *testing.T) {
 	// Simulates "localhost" resolving to 127.0.0.1 — must be blocked.
 	stub := &stubResolver{addrs: []string{"127.0.0.1"}}
-	_, err := resolveAndValidateFunc(t.Context(), stub.lookupHost, "localhost")
+	_, err := resolveAndValidate(t.Context(), stub, "localhost")
 	require.ErrorIs(t, err, errSSRFRedirect)
-}
-
-// resolveAndValidateFunc is a test shim that lets us inject a stub lookup
-// without changing the production signature of resolveAndValidate.
-func resolveAndValidateFunc(
-	ctx context.Context,
-	lookupFn func(context.Context, string) ([]string, error),
-	host string,
-) (string, error) {
-	addrs, err := lookupFn(ctx, host)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve host %s: %w", host, err)
-	}
-	if slices.ContainsFunc(addrs, isPrivateIP) {
-		return "", errSSRFRedirect
-	}
-	if len(addrs) == 0 {
-		return "", fmt.Errorf("no addresses resolved for %s", host)
-	}
-	return addrs[0], nil
 }

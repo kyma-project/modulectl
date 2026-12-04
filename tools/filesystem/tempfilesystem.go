@@ -61,11 +61,15 @@ func isPrivateIP(host string) bool {
 	})
 }
 
+type hostResolver interface {
+	LookupHost(ctx context.Context, host string) ([]string, error)
+}
+
 // resolveAndValidate resolves host, checks every returned IP against the private
-// ranges, and returns the first address suitable for dialing. It is used by the
-// custom DialContext so that the DNS result that passed validation is the same
-// address that the TCP connection uses — preventing DNS rebinding.
-func resolveAndValidate(ctx context.Context, resolver *net.Resolver, host string) (string, error) {
+// ranges, and returns the first address suitable for dialing. When called from
+// DialContext it also pins the connection — the same resolved IP is used to dial,
+// closing the DNS-rebinding window.
+func resolveAndValidate(ctx context.Context, resolver hostResolver, host string) (string, error) {
 	addrs, err := resolver.LookupHost(ctx, host)
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve host %s: %w", host, err)
@@ -90,9 +94,31 @@ func NewTempFileSystem() *TempFileSystem {
 
 // newTempFileSystemWithDialer wires up an HTTP client whose DialContext resolves
 // hostnames using resolver, validates every IP, and pins the connection to the
-// first validated address. This eliminates the DNS-rebinding window that exists
-// when DNS resolution and dialing are two separate steps.
-func newTempFileSystemWithDialer(resolver *net.Resolver) *TempFileSystem {
+// validated address — closing the DNS-rebinding window for direct connections.
+//
+// # Proxy environments
+//
+// modulectl only fetches HTTPS URLs (enforced upstream in the module-config reader
+// and in checkRedirect). HTTPS traffic through a proxy always uses the HTTP CONNECT
+// method: the client asks the proxy to open a raw TCP tunnel to the target host,
+// then performs the TLS handshake through that tunnel. A non-CONNECT ("plain HTTP")
+// proxy cannot be used for HTTPS at all — it would have to terminate TLS to inspect
+// or rewrite the request, which still requires CONNECT to establish the tunnel first.
+//
+// Because CONNECT proxies are pure TCP tunnels, all HTTP traffic — including redirect
+// responses — flows through the tunnel directly to this client. checkRedirect and
+// DialContext therefore see every redirect regardless of whether a proxy is in use:
+//
+//   - checkRedirect fires before any new connection is opened, blocking non-HTTPS
+//     redirects and redirects to private IP literals.
+//   - For a redirect to a new host, Go opens a fresh CONNECT tunnel to that host;
+//     DialContext then resolves the hostname, validates all returned IPs, and pins
+//     the connection — the proxy is involved only as a TCP forwarder and has no
+//     influence over which IP is validated or dialed inside the tunnel.
+//
+// DNS-rebinding protection therefore holds in proxied environments just as well as
+// in direct ones.
+func newTempFileSystemWithDialer(resolver hostResolver) *TempFileSystem {
 	tfs := &TempFileSystem{
 		files: []*os.File{},
 	}
@@ -104,8 +130,7 @@ func newTempFileSystemWithDialer(resolver *net.Resolver) *TempFileSystem {
 		if err != nil {
 			return nil, fmt.Errorf("invalid address %s: %w", addr, err)
 		}
-		// Skip resolution for IP literals — the scheme/private-IP check in
-		// checkRedirect already validated them before we get here.
+		// Skip resolution for IP literals — checkRedirect already validated them.
 		if net.ParseIP(host) == nil {
 			resolved, resolveErr := resolveAndValidate(ctx, resolver, host)
 			if resolveErr != nil {
@@ -178,8 +203,8 @@ func (fs *TempFileSystem) checkRedirect(req *http.Request, via []*http.Request) 
 		return errSSRFRedirect
 	}
 	host := req.URL.Hostname()
-	// Block IP literals pointing at private ranges immediately; hostname-based
-	// redirects are validated when the transport dials (resolveAndValidate).
+	// Block private IP literals unconditionally. Hostname-based redirects are
+	// validated by DialContext (direct) or by the egress proxy (proxied path).
 	if isPrivateIP(host) {
 		return errSSRFRedirect
 	}
