@@ -99,25 +99,19 @@ func NewTempFileSystem() *TempFileSystem {
 // # Proxy environments
 //
 // modulectl only fetches HTTPS URLs (enforced upstream in the module-config reader
-// and in checkRedirect). HTTPS traffic through a proxy always uses the HTTP CONNECT
-// method: the client asks the proxy to open a raw TCP tunnel to the target host,
-// then performs the TLS handshake through that tunnel. A non-CONNECT ("plain HTTP")
-// proxy cannot be used for HTTPS at all — it would have to terminate TLS to inspect
-// or rewrite the request, which still requires CONNECT to establish the tunnel first.
+// and in checkRedirect). HTTPS traffic through a proxy always uses HTTP CONNECT:
+// the client asks the proxy to open a raw TCP tunnel to the target host, then
+// performs the TLS handshake through that tunnel. A non-CONNECT ("plain HTTP")
+// proxy cannot be used for HTTPS — it would need to terminate TLS, which itself
+// requires CONNECT.
 //
-// Because CONNECT proxies are pure TCP tunnels, all HTTP traffic — including redirect
-// responses — flows through the tunnel directly to this client. checkRedirect and
-// DialContext therefore see every redirect regardless of whether a proxy is in use:
-//
-//   - checkRedirect fires before any new connection is opened, blocking non-HTTPS
-//     redirects and redirects to private IP literals.
-//   - For a redirect to a new host, Go opens a fresh CONNECT tunnel to that host;
-//     DialContext then resolves the hostname, validates all returned IPs, and pins
-//     the connection — the proxy is involved only as a TCP forwarder and has no
-//     influence over which IP is validated or dialed inside the tunnel.
-//
-// DNS-rebinding protection therefore holds in proxied environments just as well as
-// in direct ones.
+// Because Go's Transport calls DialContext with the proxy's address (not the
+// target's), our DNS-pinning in DialContext validates the proxy host, not the
+// redirect destination. checkRedirect blocks non-HTTPS schemes and private IP
+// literals unconditionally, but for hostname-based redirect destinations the proxy
+// makes its own TCP connection — modulectl cannot pin or validate that dial.
+// SSRF prevention for hostname-based redirects in a proxied environment is
+// therefore the responsibility of the proxy's egress policy.
 func newTempFileSystemWithDialer(resolver hostResolver) *TempFileSystem {
 	tfs := &TempFileSystem{
 		files: []*os.File{},
