@@ -229,14 +229,14 @@ func injectQuotedMetadata(yamlStr string, labels, annotations map[string]string)
 	if len(labels) > 0 {
 		extra.WriteString("  labels:\n")
 		for _, key := range sortedKeys(labels) {
-			extra.WriteString(fmt.Sprintf("    %q: %q\n", key, labels[key]))
+			fmt.Fprintf(&extra, "    %q: %q\n", key, labels[key])
 		}
 	}
 
 	if len(annotations) > 0 {
 		extra.WriteString("  annotations:\n")
 		for _, key := range sortedKeys(annotations) {
-			extra.WriteString(fmt.Sprintf("    %q: %q\n", key, annotations[key]))
+			fmt.Fprintf(&extra, "    %q: %q\n", key, annotations[key])
 		}
 	}
 
