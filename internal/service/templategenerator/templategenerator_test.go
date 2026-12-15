@@ -374,11 +374,9 @@ spec:
 				Manager: &contentprovider.Manager{
 					Name:      "legit-name\ninjectedName: evil",
 					Namespace: "default",
-					GroupVersionKind: metav1.GroupVersionKind{
-						Group:   "apps",
-						Version: "v1",
-						Kind:    "Deployment",
-					},
+					Group:     "apps",
+					Version:   "v1",
+					Kind:      "Deployment",
 				},
 			},
 			assertions: func(t *testing.T, mockFS *mockFileSystem) {
