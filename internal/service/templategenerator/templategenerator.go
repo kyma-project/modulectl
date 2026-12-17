@@ -46,13 +46,12 @@ type moduleTemplateMetadata struct {
 	Namespace string `json:"namespace"`
 }
 
-// moduleTemplateSpec is a local mirror of v1beta2.ModuleTemplateSpec with omitempty on
-// channel and mandatory so they are suppressed when empty/false (the upstream struct lacks omitempty).
+// moduleTemplateSpec is a local mirror of v1beta2.ModuleTemplateSpec used for safe, typed
+// YAML marshaling. It omits channel and mandatory (unused, and absent from upstream omitempty)
+// so they are never serialized into the generated ModuleTemplate.
 type moduleTemplateSpec struct {
 	ModuleName          string                     `json:"moduleName,omitempty"`
 	Version             string                     `json:"version,omitempty"`
-	Channel             string                     `json:"channel,omitempty"`
-	Mandatory           bool                       `json:"mandatory,omitempty"`
 	RequiresDowntime    bool                       `json:"requiresDowntime"`
 	Descriptor          runtime.RawExtension       `json:"descriptor"`
 	Data                *unstructured.Unstructured `json:"data,omitempty"`

@@ -334,9 +334,12 @@ spec:
 			},
 			assertions: func(t *testing.T, mockFS *mockFileSystem) {
 				t.Helper()
+				// No document separator must appear — a second document would not be parsed by yaml.Unmarshal.
+				require.NotContains(t, mockFS.writtenTemplate, "\n---\n",
+					"output must not contain a YAML document separator")
 				var parsed map[string]any
 				require.NoError(t, yaml.Unmarshal([]byte(mockFS.writtenTemplate), &parsed))
-				require.NotEqual(t, "EvilKind", parsed["kind"],
+				require.Equal(t, "ModuleTemplate", parsed["kind"],
 					"kind must remain ModuleTemplate, not be overridden by injection")
 			},
 		},
