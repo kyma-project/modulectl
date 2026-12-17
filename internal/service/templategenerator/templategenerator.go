@@ -46,14 +46,30 @@ type moduleTemplateMetadata struct {
 	Namespace string `json:"namespace"`
 }
 
+// moduleTemplateSpec is a local mirror of v1beta2.ModuleTemplateSpec with omitempty on
+// channel and mandatory so they are suppressed when empty/false (the upstream struct lacks omitempty).
+type moduleTemplateSpec struct {
+	ModuleName          string                        `json:"moduleName,omitempty"`
+	Version             string                        `json:"version,omitempty"`
+	Channel             string                        `json:"channel,omitempty"`
+	Mandatory           bool                          `json:"mandatory,omitempty"`
+	RequiresDowntime    bool                          `json:"requiresDowntime"`
+	Descriptor          runtime.RawExtension          `json:"descriptor"`
+	Data                *unstructured.Unstructured    `json:"data,omitempty"`
+	Info                *v1beta2.ModuleInfo           `json:"info,omitempty"`
+	AssociatedResources []metav1.GroupVersionKind     `json:"associatedResources,omitempty"`
+	Manager             *v1beta2.Manager              `json:"manager,omitempty"`
+	Resources           []v1beta2.Resource            `json:"resources,omitempty"`
+}
+
 // moduleTemplateOutput is an intermediate struct used for safe, typed YAML marshaling.
 // It avoids text/template string interpolation so that attacker-controlled field values
 // (icons, GVK strings, manager names, resource names) cannot inject YAML metacharacters.
 type moduleTemplateOutput struct {
-	APIVersion string                     `json:"apiVersion"`
-	Kind       string                     `json:"kind"`
-	Metadata   moduleTemplateMetadata     `json:"metadata"`
-	Spec       v1beta2.ModuleTemplateSpec `json:"spec"`
+	APIVersion string                 `json:"apiVersion"`
+	Kind       string                 `json:"kind"`
+	Metadata   moduleTemplateMetadata `json:"metadata"`
+	Spec       moduleTemplateSpec     `json:"spec"`
 }
 
 func (s *Service) GenerateModuleTemplate(
@@ -102,13 +118,13 @@ func (s *Service) GenerateModuleTemplate(
 	return nil
 }
 
-// buildSpec constructs the ModuleTemplateSpec from a ModuleConfig.
+// buildSpec constructs the moduleTemplateSpec from a ModuleConfig.
 func buildSpec(
 	moduleConfig *contentprovider.ModuleConfig,
 	shortName string,
 	data []byte,
-) (v1beta2.ModuleTemplateSpec, error) {
-	spec := v1beta2.ModuleTemplateSpec{
+) (moduleTemplateSpec, error) {
+	spec := moduleTemplateSpec{
 		ModuleName:          shortName,
 		Version:             moduleConfig.Version,
 		RequiresDowntime:    moduleConfig.RequiresDowntime,
@@ -121,7 +137,7 @@ func buildSpec(
 	if len(data) > 0 {
 		unstructuredCR, err := parseDefaultCRUnstructured(data)
 		if err != nil {
-			return v1beta2.ModuleTemplateSpec{}, fmt.Errorf("failed to parse cr data: %w", err)
+			return moduleTemplateSpec{}, fmt.Errorf("failed to parse cr data: %w", err)
 		}
 		spec.Data = unstructuredCR
 	}
@@ -140,10 +156,10 @@ func buildModuleInfo(moduleConfig *contentprovider.ModuleConfig) *v1beta2.Module
 		Repository:    moduleConfig.Repository,
 		Documentation: moduleConfig.Documentation,
 	}
-	for name, link := range moduleConfig.Icons {
+	for _, name := range sortedKeys(moduleConfig.Icons) {
 		info.Icons = append(info.Icons, v1beta2.ModuleIcon{
 			Name: name,
-			Link: link,
+			Link: moduleConfig.Icons[name],
 		})
 	}
 	return info
@@ -197,10 +213,10 @@ func buildResources(moduleConfig *contentprovider.ModuleConfig) []v1beta2.Resour
 	}
 
 	resources := make([]v1beta2.Resource, 0, len(combined))
-	for name, link := range combined {
+	for _, name := range sortedKeys(combined) {
 		resources = append(resources, v1beta2.Resource{
 			Name: name,
-			Link: link,
+			Link: combined[name],
 		})
 	}
 	return resources
@@ -229,14 +245,14 @@ func injectQuotedMetadata(yamlStr string, labels, annotations map[string]string)
 	if len(labels) > 0 {
 		extra.WriteString("  labels:\n")
 		for _, key := range sortedKeys(labels) {
-			extra.WriteString(fmt.Sprintf("    %q: %q\n", key, labels[key]))
+			fmt.Fprintf(&extra, "    %q: %q\n", key, labels[key])
 		}
 	}
 
 	if len(annotations) > 0 {
 		extra.WriteString("  annotations:\n")
 		for _, key := range sortedKeys(annotations) {
-			extra.WriteString(fmt.Sprintf("    %q: %q\n", key, annotations[key]))
+			fmt.Fprintf(&extra, "    %q: %q\n", key, annotations[key])
 		}
 	}
 
