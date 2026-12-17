@@ -49,17 +49,17 @@ type moduleTemplateMetadata struct {
 // moduleTemplateSpec is a local mirror of v1beta2.ModuleTemplateSpec with omitempty on
 // channel and mandatory so they are suppressed when empty/false (the upstream struct lacks omitempty).
 type moduleTemplateSpec struct {
-	ModuleName          string                        `json:"moduleName,omitempty"`
-	Version             string                        `json:"version,omitempty"`
-	Channel             string                        `json:"channel,omitempty"`
-	Mandatory           bool                          `json:"mandatory,omitempty"`
-	RequiresDowntime    bool                          `json:"requiresDowntime"`
-	Descriptor          runtime.RawExtension          `json:"descriptor"`
-	Data                *unstructured.Unstructured    `json:"data,omitempty"`
-	Info                *v1beta2.ModuleInfo           `json:"info,omitempty"`
-	AssociatedResources []metav1.GroupVersionKind     `json:"associatedResources,omitempty"`
-	Manager             *v1beta2.Manager              `json:"manager,omitempty"`
-	Resources           []v1beta2.Resource            `json:"resources,omitempty"`
+	ModuleName          string                     `json:"moduleName,omitempty"`
+	Version             string                     `json:"version,omitempty"`
+	Channel             string                     `json:"channel,omitempty"`
+	Mandatory           bool                       `json:"mandatory,omitempty"`
+	RequiresDowntime    bool                       `json:"requiresDowntime"`
+	Descriptor          runtime.RawExtension       `json:"descriptor"`
+	Data                *unstructured.Unstructured `json:"data,omitempty"`
+	Info                *v1beta2.ModuleInfo        `json:"info,omitempty"`
+	AssociatedResources []metav1.GroupVersionKind  `json:"associatedResources,omitempty"`
+	Manager             *v1beta2.Manager           `json:"manager,omitempty"`
+	Resources           []v1beta2.Resource         `json:"resources,omitempty"`
 }
 
 // moduleTemplateOutput is an intermediate struct used for safe, typed YAML marshaling.
