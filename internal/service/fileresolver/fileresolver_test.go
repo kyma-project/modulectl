@@ -3,6 +3,8 @@ package fileresolver_test
 import (
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	commonerrors "github.com/kyma-project/modulectl/internal/common/errors"
 	"github.com/kyma-project/modulectl/internal/service/contentprovider"
 	"github.com/kyma-project/modulectl/internal/service/fileresolver"
+	"github.com/kyma-project/modulectl/tools/filesystem"
 )
 
 const filePattern = "kyma-module-manifest-*.yaml"
@@ -174,6 +177,39 @@ func Test_Resolve_WhenLocalFile_Returns_Error_WhenFileDoesNotExist(t *testing.T)
 	assert.Empty(t, result)
 }
 
+func Test_Resolve_WhenLocalFile_IsSymlink_ReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.yaml")
+	require.NoError(t, os.WriteFile(target, []byte("data"), 0o600))
+	symlink := filepath.Join(dir, "manifest.yaml")
+	require.NoError(t, os.Symlink(target, symlink))
+
+	resolver, _ := fileresolver.NewFileResolver(filePattern, filesystem.NewTempFileSystem())
+	fileRef := urlOrFileRef("manifest.yaml")
+	result, err := resolver.Resolve(fileRef, dir)
+
+	require.ErrorIs(t, err, commonerrors.ErrInvalidArg)
+	assert.Contains(t, err.Error(), "is a symlink")
+	assert.Empty(t, result)
+}
+
+func Test_Resolve_WhenLocalFile_IsSymlinkEscapingBaseDir_ReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("secret"), 0o600))
+	symlink := filepath.Join(dir, "manifest.yaml")
+	require.NoError(t, os.Symlink(outsideFile, symlink))
+
+	resolver, _ := fileresolver.NewFileResolver(filePattern, filesystem.NewTempFileSystem())
+	fileRef := urlOrFileRef("manifest.yaml")
+	result, err := resolver.Resolve(fileRef, dir)
+
+	require.ErrorIs(t, err, commonerrors.ErrInvalidArg)
+	assert.Contains(t, err.Error(), "is a symlink")
+	assert.Empty(t, result)
+}
+
 type tmpfileSystemStub struct{}
 
 func (*tmpfileSystemStub) DownloadTempFile(_ string, _ string, _ *url.URL) (string, error) {
@@ -184,6 +220,10 @@ func (s *tmpfileSystemStub) FileExists(filePath string) (bool, error) {
 	if strings.Contains(filePath, "path/to/manifest.yaml") || strings.Contains(filePath, "manifest.yaml") {
 		return true, nil
 	}
+	return false, nil
+}
+
+func (s *tmpfileSystemStub) IsSymlink(_ string) (bool, error) {
 	return false, nil
 }
 
@@ -202,6 +242,10 @@ func (s *tempfileSystemErrorStub) FileExists(filePath string) (bool, error) {
 		return false, nil
 	}
 	return false, errors.New("error checking if file exists")
+}
+
+func (s *tempfileSystemErrorStub) IsSymlink(_ string) (bool, error) {
+	return false, nil
 }
 
 func (s *tempfileSystemErrorStub) RemoveTempFiles() []error {
